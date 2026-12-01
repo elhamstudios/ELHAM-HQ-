@@ -1,12 +1,10 @@
 import express from "express";
 import crypto from "crypto";
-import Anthropic from "@anthropic-ai/sdk";
 import { createClient } from "@supabase/supabase-js";
 import nodemailer from "nodemailer";
 
 const E = process.env;
-const MODEL = E.MODEL || "claude-sonnet-5-5";
-const ai = new Anthropic({ apiKey: E.ANTHROPIC_API_KEY });
+const MODEL = E.MODEL || "llama-3.3-70b-versatile"; // override with MODEL env var if Groq retires it
 const db = createClient(E.SUPABASE_URL, E.SUPABASE_KEY);
 const mail = E.SMTP_USER ? nodemailer.createTransport({ service: "gmail", auth: { user: E.SMTP_USER, pass: E.SMTP_PASS } }) : null;
 const app = express();
@@ -47,19 +45,44 @@ function teamExec(team) {
   };
 }
 
+/* ---------- Groq (OpenAI-compatible API) ---------- */
+const wait = ms => new Promise(r => setTimeout(r, ms));
+
+async function groq(body, retry = true) {
+  if (!E.GROQ_KEY) throw new Error("GROQ_KEY is not set");
+  const r = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${E.GROQ_KEY}` },
+    body: JSON.stringify(body)
+  });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    // Llama occasionally produces a malformed tool call or hits a rate limit: try once more
+    if (retry && (r.status === 429 || r.status >= 500 || j.error?.code === "tool_use_failed")) {
+      await wait(1500);
+      return groq(body, false);
+    }
+    throw new Error(j.error?.message || `Groq error ${r.status}`);
+  }
+  return j.choices[0].message;
+}
+
+// Tool definitions stay in the original format below and are converted here
+const toGroqTools = tools => tools.map(t => ({ type: "function", function: { name: t.name, description: t.description, parameters: t.input_schema } }));
+
 /* ---------- generic tool loop ---------- */
 async function run({ system, messages, tools, exec }) {
-  const msgs = [...messages];
+  const msgs = [{ role: "system", content: system }, ...messages];
+  const defs = toGroqTools(tools);
   for (let i = 0; i < 6; i++) {
-    const r = await ai.messages.create({ model: MODEL, max_tokens: 1024, system, tools, messages: msgs });
-    msgs.push({ role: "assistant", content: r.content });
-    if (r.stop_reason !== "tool_use") return r.content.filter(b => b.type === "text").map(b => b.text).join("\n");
-    const results = [];
-    for (const b of r.content.filter(b => b.type === "tool_use")) {
-      let out; try { out = await exec(b.name, b.input); } catch (e) { out = { error: e.message }; }
-      results.push({ type: "tool_result", tool_use_id: b.id, content: JSON.stringify(out ?? null) });
+    const m = await groq({ model: MODEL, max_completion_tokens: 1024, messages: msgs, tools: defs, tool_choice: "auto" });
+    if (!m.tool_calls?.length) return m.content || "";
+    msgs.push({ role: "assistant", content: m.content || "", tool_calls: m.tool_calls });
+    for (const c of m.tool_calls) {
+      let out;
+      try { out = await exec(c.function.name, JSON.parse(c.function.arguments || "{}")); } catch (e) { out = { error: e.message }; }
+      msgs.push({ role: "tool", tool_call_id: c.id, content: JSON.stringify(out ?? null) });
     }
-    msgs.push({ role: "user", content: results });
   }
   return "I ran out of steps on that. Try a narrower question.";
 }
