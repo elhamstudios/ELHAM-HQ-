@@ -62,6 +62,7 @@ async function groq(body, retry = true) {
       await wait(1500);
       return groq(body, false);
     }
+    console.error("Groq error", r.status, JSON.stringify(j));
     throw new Error(j.error?.message || `Groq error ${r.status}`);
   }
   return j.choices[0].message;
@@ -259,7 +260,7 @@ app.use("/api", (q, s, next) => {
   if (!d.length || k.length !== d.length || !crypto.timingSafeEqual(k, d)) return s.sendStatus(401);
   next();
 });
-const wrap = f => (q, s) => f(q, s).catch(e => { console.error(e); s.status(500).json({ error: "server" }); });
+const wrap = f => (q, s) => f(q, s).catch(e => { console.error(e); s.status(500).json({ error: String(e.message || e) }); });
 app.get("/api/overview", wrap(async (_q, s) => s.json(await overview())));
 app.get("/api/pending", wrap(async (_q, s) => s.json((await db.from("emails").select("id,to_email,subject,body").eq("status", "pending").order("id")).data || [])));
 app.post("/api/email/:id/:d", wrap(async (q, s) => s.json({ result: await decideEmail(+q.params.id, q.params.d === "approve") })));
